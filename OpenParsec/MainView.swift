@@ -32,6 +32,9 @@ struct MainView: View {
 	@State var pollTimer: Timer?
 	@State var approvalStartedAt: Date?
 	@State var connectStartedAt = Date()
+	@State private var attemptPolicy = ConnectionAttemptPolicy()
+	@State private var approvalPolls = 0
+	@State private var showConnectionHelp = false
 
 	@State var isRefreshing: Bool = false
 	@State var refreshError: String?
@@ -183,9 +186,11 @@ struct MainView: View {
 										Spacer()
 										Button(action: reconnectLastHost) {
 											Text("Reconnect")
+												.lineLimit(1)
+												.fixedSize()
 												.foregroundColor(.white)
-												.padding(.horizontal, 12)
-												.padding(.vertical, 6)
+												.padding(.horizontal, 16)
+												.frame(minHeight: 44)
 												.background(Color("AccentColor"))
 												.cornerRadius(8)
 										}
@@ -193,7 +198,8 @@ struct MainView: View {
 											Image(systemName: "xmark")
 												.foregroundColor(Color("Foreground"))
 												.opacity(0.5)
-												.padding(8)
+												.frame(width: 44, height: 44)
+												.contentShape(Rectangle())
 										}
 									}
 									.padding()
@@ -241,15 +247,14 @@ struct MainView: View {
 											.multilineTextAlignment(.center)
 											.opacity(0.5)
 										Button(action: { connectTo(i) }) {
-											ZStack {
-												Rectangle()
-													.fill(Color("AccentColor"))
-													.cornerRadius(8)
-												Text("Connect")
-													.foregroundColor(.white)
-													.padding(8)
-											}
-											.frame(maxWidth: 100)
+											Text("Connect")
+												.lineLimit(1)
+												.fixedSize()
+												.foregroundColor(.white)
+												.padding(.horizontal, 28)
+												.frame(minHeight: 44)
+												.background(Color("AccentColor"))
+												.cornerRadius(8)
 										}
 									}
 
@@ -365,7 +370,13 @@ struct MainView: View {
 				.padding(.top, -8)
 				.frame(maxWidth: .infinity)
 				.alert(isPresented: $showBaseAlert) {
-					Alert(title: Text(baseAlertText))
+					if showConnectionHelp {
+						return Alert(title: Text("Connection failed"), message: Text(baseAlertText),
+							primaryButton: .default(Text("Open App Settings"), action: {
+								if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+							}), secondaryButton: .cancel(Text("OK")))
+					}
+					return Alert(title: Text(baseAlertText))
 				}
 
 				// Page controls
@@ -401,7 +412,10 @@ struct MainView: View {
 				.zIndex(1)
 			}
 			.onAppear(perform: initView)
-			.onDisappear { ParsecBackgroundManager.shared.onShortcutReconnect = nil }
+			.onDisappear {
+				pollTimer?.invalidate()
+				ParsecBackgroundManager.shared.onShortcutReconnect = nil
+			}
 			.disabled(busy) // disable view if busy
 
 			// Settings screen
@@ -409,32 +423,29 @@ struct MainView: View {
 
 			// Loading elements
 			if isConnecting {
-				ZStack {
-					Rectangle() // Darken background
-						.fill(Color.black)
-						.opacity(0.5)
-						.edgesIgnoringSafeArea(.all)
-					VStack {
-						ActivityIndicator(isAnimating: $isConnecting, style: .large, tint: .white)
-							.padding()
-						Text(waitingForApproval ? "Waiting for \(connectingToName) to approve you..." : retryingConnect ? "\(connectingToName) didn't answer, trying again..." : "Requesting connection to \(connectingToName)...")
-							.multilineTextAlignment(.center)
-						Button(action: cancelConnection) {
-							ZStack {
-								Rectangle()
-									.fill(Color("BackgroundButton"))
-									.cornerRadius(8)
-								Text("Cancel")
-									.foregroundColor(.red)
-							}
-						}
-						.frame(maxWidth: 100, maxHeight: 48)
+				VStack(spacing: 12) {
+					ActivityIndicator(isAnimating: $isConnecting, style: .large, tint: .white)
+					Text(waitingForApproval ? "Waiting for \(connectingToName) to approve you..." : retryingConnect ? "\(connectingToName) didn't answer, trying again..." : "Requesting connection to \(connectingToName)...")
+						.font(.system(size: 16, weight: .medium))
+						.foregroundColor(.white)
+						.multilineTextAlignment(.center)
+						.padding(.horizontal)
+					Button(action: cancelConnection) {
+						Text("Cancel")
+							.font(.system(size: 15, weight: .semibold))
+							.foregroundColor(.white)
+							.padding(.horizontal, 20)
+							.frame(minHeight: 44)
+							.background(Color.white.opacity(0.2))
+							.cornerRadius(8)
 					}
-					.padding()
-					.background(Rectangle().fill(Color("BackgroundPrompt")))
-					.cornerRadius(8)
-					.padding()
+					.padding(.top, 4)
+					if SettingsHandler.showConnectionLog {
+						ConnectionLogPanel()
+					}
 				}
+				.frame(maxWidth: .infinity, maxHeight: .infinity)
+				.background(Color.black.opacity(0.85).edgesIgnoringSafeArea(.all))
 			}
 		}
 		.foregroundColor(Color("Foreground"))
@@ -596,6 +607,7 @@ struct MainView: View {
 							guard let info: ErrorInfo = try? decoder.decode(ErrorInfo.self, from: data) else { return }
 
 							baseAlertText = "Error gathering user info: \(info.error)"
+							showConnectionHelp = false
 							showBaseAlert = true
 						}
 					}
@@ -649,6 +661,7 @@ struct MainView: View {
 							guard let info: ErrorInfo = try? decoder.decode(ErrorInfo.self, from: data) else { return }
 
 							baseAlertText = "Error gathering friends: \(info.error)"
+							showConnectionHelp = false
 							showBaseAlert = true
 						}
 					}
@@ -659,6 +672,7 @@ struct MainView: View {
 	}
 
 	func connectTo(_ who: IdentifiableHostInfo, retried: Bool = false) {
+		showConnectionHelp = false
 		if NetworkWatcher.shared.noNetwork {
 			appNote("[connect] no network, not trying")
 			withAnimation {
@@ -674,6 +688,11 @@ struct MainView: View {
 		if let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).flatMap({ $0.windows }).first(where: { $0.isKeyWindow }) {
 			let scale = window.screen.nativeScale
 			ParsecResolution.updateClientResolution(width: Int(window.bounds.width * scale), height: Int(window.bounds.height * scale))
+		} else {
+			// no key window yet on a launch reconnect, without this it asks the host for 3840x2160
+			let screen = UIScreen.main
+			let scale = screen.nativeScale
+			ParsecResolution.updateClientResolution(width: Int(screen.bounds.width * scale), height: Int(screen.bounds.height * scale))
 		}
 
 		pollTimer?.invalidate()
@@ -687,8 +706,10 @@ struct MainView: View {
 
 		connectStartedAt = Date()
 		let status = CParsec.connect(who.id)
-		appNote("[connect] started, status \(status.rawValue)")
+		appNote("[connect] started, status \(status.rawValue), network \(NetworkWatcher.shared.interfaceDescription)")
 		connectPolls = 0
+		attemptPolicy = ConnectionAttemptPolicy()
+		approvalPolls = 0
 		approvalStartedAt = nil
 
 		// Polling status
@@ -700,6 +721,7 @@ struct MainView: View {
 	}
 
 	func pollConnect(_ who: IdentifiableHostInfo) {
+		guard isConnecting, attemptPolicy.tick(isActive: UIApplication.shared.applicationState == .active) else { return }
 		let status = CParsec.getStatus()
 		connectPolls += 1
 
@@ -710,7 +732,16 @@ struct MainView: View {
 			return
 		}
 
-		if status == PARSEC_CONNECTING { return } // wait
+		if status == PARSEC_CONNECTING {
+			if attemptPolicy.timedOut { retryOrGiveUp(who) }
+			return
+		}
+
+		if ConnectionAttemptPolicy.shouldRetry(isPeerFailure: status.isPeerConnectionFailure, alreadyRetried: retryingConnect) {
+			appNote("[connect] retrying peer setup, code \(status.rawValue)")
+			retryOrGiveUp(who)
+			return
+		}
 
 		if status == CONNECT_WRN_APPROVAL {
 			if approvalStartedAt == nil {
@@ -720,10 +751,11 @@ struct MainView: View {
 					return
 				}
 			}
-			let started = approvalStartedAt ?? Date()
-			approvalStartedAt = started
+			approvalStartedAt = approvalStartedAt ?? Date()
+			approvalPolls += 1
+			attemptPolicy = ConnectionAttemptPolicy()
 			if !waitingForApproval { withAnimation { waitingForApproval = true } }
-			if Date().timeIntervalSince(started) < 60 { return }
+			if approvalPolls < 60 { return }
 		}
 
 		withAnimation {
@@ -740,7 +772,8 @@ struct MainView: View {
 			}
 		} else {
 			CParsec.disconnect()
-			baseAlertText = status.readable(connecting: true)
+			baseAlertText = status.connectionMessage(connecting: true)
+			showConnectionHelp = status.isLocalNetworkFailure
 			showBaseAlert = true
 		}
 
@@ -757,6 +790,7 @@ struct MainView: View {
 		withAnimation {
 			isConnecting = false
 			retryingConnect = false
+			waitingForApproval = false
 		}
 		baseAlertText = "\(who.hostname) didn't answer the connection request"
 		showBaseAlert = true
